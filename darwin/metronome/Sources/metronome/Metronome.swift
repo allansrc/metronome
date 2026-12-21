@@ -40,6 +40,29 @@ class Metronome {
     private var rampStageIndex = 0
     private var rampCompletedMeasures = 0
     private var playbackToken = 0
+
+    // -- Sound changes while playing ------------------------------------------
+    // A new sound is decoded off the main thread and swapped in at the next
+    // bar line, so the metronome never stops or restarts the bar.
+
+    /// Decodes new sound files without blocking the main thread.
+    private let soundQueue = DispatchQueue(label: "com.metronome.sound-loader", qos: .userInitiated)
+    /// Guards the audio files and the bar buffers built from them, since a
+    /// tempo ramp builds its next measure on the audio thread.
+    private let soundLock = NSLock()
+    /// Bumped on each change, so a slower decode never overwrites a newer
+    /// choice. Main thread only.
+    private var mainSoundVersion = 0
+    private var accentedSoundVersion = 0
+    /// True while the looping bar started at player sample zero, so bar lines
+    /// fall on multiples of its length.
+    private var loopAlignedToZero = false
+    /// The pending swap; a newer change replaces it.
+    private var loopSwap: DispatchWorkItem?
+    /// How long before the bar line the new bar is queued. Covers main thread
+    /// jitter; a swap that misses the line lands one bar later, never twice.
+    private static let swapLead: TimeInterval = 0.12
+
     /// Initialize the metronome with the main and accented audio files.
     init(
         mainFileBytes: Data, 
@@ -120,11 +143,13 @@ class Metronome {
         }
         playbackToken += 1
         if rampEnabled {
+            loopAlignedToZero = false
             if rampStatus != "completed" { rampStatus = "running" }
             scheduleRampMeasure(token: playbackToken)
             emitRampProgress()
         } else {
             audioBuffer = generateBuffer()
+            loopAlignedToZero = true
         }
     }
 
@@ -145,6 +170,9 @@ class Metronome {
 
     private func stopPlayback() {
         playbackToken += 1
+        loopSwap?.cancel()
+        loopSwap = nil
+        loopAlignedToZero = false
         // Stop the beat callback before operating on the player node.
         stopBeatTimer()
         if audioBuffer != nil {
@@ -176,22 +204,92 @@ class Metronome {
         }
     }
     
+    /// Changes the sounds. While playing, the beat keeps going: the new sounds
+    /// start at the next bar line (or the next measure of a tempo ramp).
     func setAudioFile(mainFileBytes: Data, accentedFileBytes: Data) {
         if mainFileBytes.isEmpty && accentedFileBytes.isEmpty { return }
+        if !mainFileBytes.isEmpty { mainSoundVersion += 1 }
+        if !accentedFileBytes.isEmpty { accentedSoundVersion += 1 }
 
-        let wasPlaying = isPlaying
-        if wasPlaying { stop() }
-
-        if !mainFileBytes.isEmpty {
-            audioFileMain = try! AVAudioFile(fromData: mainFileBytes)
+        guard isPlaying else {
+            // Nothing to keep in time: apply at once, so a play() that
+            // follows already uses the new sounds.
+            applySoundChange(
+                main: mainFileBytes.isEmpty ? nil : try? AVAudioFile(fromData: mainFileBytes),
+                accented: accentedFileBytes.isEmpty ? nil : try? AVAudioFile(fromData: accentedFileBytes)
+            )
+            return
         }
-        if !accentedFileBytes.isEmpty {
-            audioFileAccented = try! AVAudioFile(fromData: accentedFileBytes)
+
+        let mainVersion = mainSoundVersion
+        let accentedVersion = accentedSoundVersion
+        soundQueue.async { [weak self] in
+            let main = mainFileBytes.isEmpty ? nil : try? AVAudioFile(fromData: mainFileBytes)
+            let accented = accentedFileBytes.isEmpty ? nil : try? AVAudioFile(fromData: accentedFileBytes)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.applySoundChange(
+                    main: mainVersion == self.mainSoundVersion ? main : nil,
+                    accented: accentedVersion == self.accentedSoundVersion ? accented : nil
+                )
+            }
         }
+    }
 
-        reconnectPlayerNode()
+    /// Main thread. Nil keeps the current sound.
+    private func applySoundChange(main: AVAudioFile?, accented: AVAudioFile?) {
+        if main == nil && accented == nil { return }
+        let format = audioFileMain.processingFormat
+        let sameFormat = [main, accented].allSatisfy { $0 == nil || $0!.processingFormat == format }
+        // A bar can only be swapped in mid-play when it keeps the player's
+        // format and the bar grid is known; otherwise restart as before.
+        guard sameFormat, !isPlaying || rampEnabled || loopAlignedToZero else {
+            let wasPlaying = isPlaying
+            if wasPlaying { stop() }
+            setAudioFiles(main: main, accented: accented)
+            reconnectPlayerNode()
+            if wasPlaying { play() }
+            return
+        }
+        setAudioFiles(main: main, accented: accented)
+        // A ramp builds each measure when it is due, so it picks them up.
+        if isPlaying && !rampEnabled { scheduleLoopSwap() }
+    }
 
-        if wasPlaying { play() }
+    private func setAudioFiles(main: AVAudioFile?, accented: AVAudioFile?) {
+        soundLock.lock()
+        defer { soundLock.unlock() }
+        if let main = main { audioFileMain = main }
+        if let accented = accented { audioFileAccented = accented }
+    }
+
+    /// Queues the bar with the current sounds to replace the looping one at
+    /// the next bar line. Only one swap is ever pending.
+    private func scheduleLoopSwap() {
+        loopSwap?.cancel()
+        let token = playbackToken
+        let swap = DispatchWorkItem { [weak self] in
+            guard let self = self, token == self.playbackToken, self.isPlaying, !self.rampEnabled else { return }
+            self.loopSwap = nil
+            let bar = self.buildBuffer()
+            self.audioPlayerNode.scheduleBuffer(bar, at: nil, options: [.loops, .interruptsAtLoop], completionHandler: nil)
+            self.audioBuffer = bar
+        }
+        loopSwap = swap
+        DispatchQueue.main.asyncAfter(deadline: .now() + secondsUntilSwap(), execute: swap)
+    }
+
+    /// Time until the new bar should be queued: [swapLead] before the next
+    /// bar line, or before the one after when that line is too close.
+    private func secondsUntilSwap() -> TimeInterval {
+        guard let bar = audioBuffer, bar.frameLength > 0,
+              let nodeTime = audioPlayerNode.lastRenderTime,
+              let playerTime = audioPlayerNode.playerTime(forNodeTime: nodeTime),
+              playerTime.sampleTime >= 0 else { return 0 }
+        let barFrames = Int64(bar.frameLength)
+        let barSeconds = Double(barFrames) / playerTime.sampleRate
+        let toLine = Double(barFrames - playerTime.sampleTime % barFrames) / playerTime.sampleRate
+        return toLine > Self.swapLead ? toLine - Self.swapLead : toLine + barSeconds - Self.swapLead
     }
     
     var getVolume: Int {
@@ -283,6 +381,8 @@ class Metronome {
 #endif
     /// Generate buffer with accents based on time signature
     private func buildBuffer() -> AVAudioPCMBuffer {
+        soundLock.lock()
+        defer { soundLock.unlock() }
         audioFileMain.framePosition = 0
         audioFileAccented.framePosition = 0
 

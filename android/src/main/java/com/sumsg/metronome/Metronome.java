@@ -22,8 +22,12 @@ import io.flutter.plugin.common.EventChannel;
 public class Metronome {
     private final Object mLock = new Object();
     private final AudioTrack audioTrack;
-    private short[] mainSound;
-    private short[] accentedSound;
+    // Read by the playback thread; replaced whole, never mutated.
+    private volatile short[] mainSound;
+    private volatile short[] accentedSound;
+    /// Set when the sounds change while playing; the playback thread then
+    /// writes the next bar with them, without restarting the bar.
+    private volatile boolean soundsChanged = false;
     private short[] audioBuffer;
     private final int SAMPLE_RATE;
     public int audioBpm;
@@ -162,6 +166,9 @@ public class Metronome {
         }
     }
 
+    /// Changes the sounds. While playing, the beat keeps going: the bar after
+    /// the one already queued uses the new sounds. A later play() rebuilds the
+    /// bar anyway.
     public void setAudioFile(byte[] mainFileBytes, byte[] accentedFileBytes) {
         if (mainFileBytes.length > 0) {
             mainSound = byteArrayToShortArray(mainFileBytes);
@@ -170,10 +177,7 @@ public class Metronome {
             accentedSound = byteArrayToShortArray(accentedFileBytes);
         }
         if (mainFileBytes.length > 0 || accentedFileBytes.length > 0) {
-            if (isPlaying()) {
-                pause();
-                play();
-            }
+            soundsChanged = true;
         }
     }
 
@@ -233,23 +237,32 @@ public class Metronome {
 
     private short[] generateBuffer() {
         currentTick = 0;
+        soundsChanged = false;
+        short[] bufferBar = buildBar();
+        updated = false;
+        return bufferBar;
+    }
+
+    /// One bar at the current tempo, accents and sounds.
+    private short[] buildBar() {
+        short[] main = mainSound;
+        short[] accented = accentedSound;
         int framesPerBeat = (int) (SAMPLE_RATE * 60 / (float) audioBpm);
         short[] bufferBar;
         int beats = getTotalBeats();
         if (beats < 2) {
             bufferBar = new short[framesPerBeat];
-            int soundLength = Math.min(framesPerBeat, mainSound.length);
-            System.arraycopy(mainSound, 0, bufferBar, 0, soundLength);
+            int soundLength = Math.min(framesPerBeat, main.length);
+            System.arraycopy(main, 0, bufferBar, 0, soundLength);
         } else {
             int bufferSize = framesPerBeat * beats;
             bufferBar = new short[bufferSize];
             for (int i = 0; i < beats; i++) {
-                short[] sound = isAccentBeat(i) ? accentedSound : mainSound;
+                short[] sound = isAccentBeat(i) ? accented : main;
                 int soundLength = Math.min(framesPerBeat, sound.length);
                 System.arraycopy(sound, 0, bufferBar, i * framesPerBeat, soundLength);
             }
         }
-        updated = false;
         return bufferBar;
     }
 
@@ -290,6 +303,12 @@ public class Metronome {
                     if (updated) {
                         audioBuffer = generateBuffer();
                     } else {
+                        if (soundsChanged) {
+                            // Cleared first, so a change made while building
+                            // is picked up by the next bar.
+                            soundsChanged = false;
+                            audioBuffer = buildBar();
+                        }
                         audioTrack.write(audioBuffer, 0, audioBuffer.length);
                         completeRampMeasure();
                     }
