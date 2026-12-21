@@ -1,3 +1,8 @@
+## 3.0.1
+
+* `setAudioFile` no longer stops the metronome: while playing, the new sounds start at the next bar line (iOS, macOS, Android). On iOS and macOS the files are decoded off the main thread, and the latest change wins when several arrive within one bar.
+* From upstream 2.0.14: fix the deprecated iOS Bluetooth HFP option and raise the minimum iOS deployment target to 15.0.
+
 ## 3.0.0
 
 * **Breaking:** Replaced `int timeSignature` with `List<int> accentPattern` on `init`, `setAccentPattern`, and `getAccentPattern`. Each value is a group size; the first beat of each group is accented (e.g. `[4]` = simple quadruple, `[3, 3]` = compound 6/8 feel, `[2, 2, 3]` = common 7/8 grouping).
