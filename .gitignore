@@ -35,3 +35,6 @@ example/windows/.vs/
 .metadata
 darwin/metronome/.swiftpm/*
 darwin/metronome/.build/
+
+# Installed by ohpm; links into a local OpenHarmony checkout.
+ohos/oh_modules/
